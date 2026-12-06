@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import plugin from '../src/worker.ts';
+import plugin, { AudioJobStore } from '../src/worker.ts';
 
 const actions = new Map();
 const data = new Map();
@@ -16,6 +16,63 @@ await plugin.definition.setup({
 });
 const auth = { companyId: 'company-a', actor: { type: 'user', userId: 'user-a' } };
 const request = { companyId: 'company-a', audioBase64: 'AA==', mimeType: 'audio/wav', language: 'de' };
+
+function fakeClock() {
+  let nextId = 1;
+  const timers = new Map();
+  return {
+    setTimeout(callback) { const id = nextId++; timers.set(id, callback); return id; },
+    clearTimeout(id) { timers.delete(id); },
+    tick() { const pending = [...timers.values()]; timers.clear(); for (const callback of pending) callback(); },
+    get size() { return timers.size; },
+  };
+}
+
+test('completed audio jobs are delivered atomically and release their expiry timer', async () => {
+  const clock = fakeClock();
+  const store = new AudioJobStore({ ttlMs: 100, setTimer: clock.setTimeout, clearTimer: clock.clearTimeout, createId: () => 'job-ready' });
+  const { jobId } = store.start('company-a', 'user-a', async () => ({ text: 'sensitive transcript', audioBase64: 'sensitive wav' }));
+  await new Promise(setImmediate);
+
+  assert.deepEqual(store.poll('company-a', 'user-a', jobId), {
+    status: 'ready', result: { text: 'sensitive transcript', audioBase64: 'sensitive wav' },
+  });
+  assert.equal(store.size, 0);
+  assert.equal(clock.size, 0);
+  assert.throws(() => store.poll('company-a', 'user-a', jobId), /not found/);
+});
+
+test('failed audio jobs are delivered once and release their expiry timer', async () => {
+  const clock = fakeClock();
+  const store = new AudioJobStore({ ttlMs: 100, setTimer: clock.setTimeout, clearTimer: clock.clearTimeout, createId: () => 'job-error' });
+  const { jobId } = store.start('company-a', 'user-a', async () => { throw new Error('provider detail'); });
+  await new Promise(setImmediate);
+
+  assert.deepEqual(store.poll('company-a', 'user-a', jobId), {
+    status: 'error', error: 'Local audio processing failed; check the Voice plugin configuration',
+  });
+  assert.equal(store.size, 0);
+  assert.equal(clock.size, 0);
+  assert.throws(() => store.poll('company-a', 'user-a', jobId), /not found/);
+});
+
+test('audio jobs expire without a later action and clean up after pending work settles', async () => {
+  const clock = fakeClock();
+  let finish;
+  const store = new AudioJobStore({ ttlMs: 100, setTimer: clock.setTimeout, clearTimer: clock.clearTimeout, createId: () => 'job-expiring' });
+  const { jobId } = store.start('company-a', 'user-a', signal => new Promise(resolve => {
+    finish = resolve;
+    signal.addEventListener('abort', () => resolve({ text: 'must not be retained' }), { once: true });
+  }));
+  await new Promise(setImmediate);
+
+  clock.tick();
+  assert.equal(clock.size, 0);
+  await new Promise(setImmediate);
+  assert.equal(store.size, 0);
+  assert.throws(() => store.poll('company-a', 'user-a', jobId), /not found/);
+  finish?.({ text: 'too late' });
+});
 
 test('worker rejects company spoofing and agent calls before reading task data', async () => {
   await assert.rejects(actions.get('voice-transcribe')({ ...request, companyId: 'company-b' }, auth), /authenticated company user/);

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import manifest from '../src/manifest.ts';
 import {
   assertLocalVoiceboxUrl, parseConfig, voiceForLanguage, decodeBase64Audio, normaliseAudioMime,
-  cleanSpokenText, voiceMessage, routeTarget, rememberVoiceAgent, voiceSessionTarget, isAgentComment, createSpeechDetector, vadDecision,
+  cleanSpokenText, voiceMessage, routeTarget, rememberVoiceAgent, voiceOpenRequest, voiceSessionTarget, isAgentComment, createSpeechDetector, vadDecision,
 } from '../src/lib/voice-utils.mjs';
 
 test('configuration defaults to local German speech', () => {
@@ -117,6 +117,14 @@ test('the last explicitly selected voice agent is restored by company for the br
   assert.deepEqual(voiceSessionTarget('/HUM/dashboard', 'company-a', 'explicit-task', storage), { kind: 'issue', ref: 'explicit-task' });
   rememberVoiceAgent('company-a', undefined, storage);
   assert.deepEqual(voiceSessionTarget('/HUM/chats/vera', 'company-a', undefined, storage), { kind: 'chat', ref: 'vera' });
+});
+
+test('the task toolbar accepts only a matching company and a valid explicit issue context', () => {
+  assert.deepEqual(voiceOpenRequest({ companyId: 'company-a', issueId: 'HUM-966' }, 'company-a', '/HUM/dashboard'), {
+    issueId: 'HUM-966', target: { kind: 'issue', ref: 'HUM-966' },
+  });
+  assert.equal(voiceOpenRequest({ companyId: 'company-b', issueId: 'HUM-966' }, 'company-a', '/HUM/dashboard'), null);
+  assert.equal(voiceOpenRequest({ companyId: 'company-a', issueId: '../other' }, 'company-a', '/HUM/dashboard'), null);
 });
 
 test('only agent-authored non-deleted comments are audible', () => {

@@ -14,14 +14,114 @@ type AudioJob = {
   state: JobState;
   result?: unknown;
   error?: string;
-  expiresAt: number;
+  expired: boolean;
+  expiry?: ReturnType<typeof setTimeout>;
   controller: AbortController;
   settled: Promise<void>;
 };
 
-const jobs = new Map<string, AudioJob>();
 const JOB_TTL_MS = 10 * 60_000;
 const MAX_ACTIVE_JOBS = 4;
+const MAX_STORED_JOBS = 16;
+
+type AudioJobStoreOptions = {
+  ttlMs?: number;
+  createId?: () => string;
+  setTimer?: typeof setTimeout;
+  clearTimer?: typeof clearTimeout;
+};
+
+export class AudioJobStore {
+  readonly #jobs = new Map<string, AudioJob>();
+  readonly #ttlMs: number;
+  readonly #createId: () => string;
+  readonly #setTimer: typeof setTimeout;
+  readonly #clearTimer: typeof clearTimeout;
+
+  constructor({ ttlMs = JOB_TTL_MS, createId = randomUUID, setTimer = setTimeout, clearTimer = clearTimeout }: AudioJobStoreOptions = {}) {
+    this.#ttlMs = ttlMs;
+    this.#createId = createId;
+    this.#setTimer = setTimer;
+    this.#clearTimer = clearTimer;
+  }
+
+  get size(): number { return this.#jobs.size; }
+
+  #retire(jobId: string, job: AudioJob): void {
+    if (this.#jobs.get(jobId) !== job) return;
+    if (job.expiry !== undefined) this.#clearTimer(job.expiry);
+    job.expiry = undefined;
+    job.result = undefined;
+    job.error = undefined;
+    this.#jobs.delete(jobId);
+  }
+
+  #owned(companyId: string, ownerId: string, jobId: string): AudioJob {
+    const job = this.#jobs.get(jobId);
+    if (!job || job.companyId !== companyId || job.ownerId !== ownerId || job.expired) throw new Error('Voice job not found');
+    return job;
+  }
+
+  #expire(jobId: string, job: AudioJob): void {
+    if (this.#jobs.get(jobId) !== job) return;
+    job.expired = true;
+    job.expiry = undefined;
+    job.result = undefined;
+    job.error = undefined;
+    job.controller.abort();
+    if (job.state === 'pending') void job.settled.then(() => this.#retire(jobId, job));
+    else this.#retire(jobId, job);
+  }
+
+  start(companyId: string, ownerId: string, work: (signal: AbortSignal) => Promise<unknown>): { jobId: string } {
+    const active = [...this.#jobs.values()].filter((job) => job.state === 'pending' && !job.expired);
+    if (active.length >= MAX_ACTIVE_JOBS || active.filter((job) => job.companyId === companyId && job.ownerId === ownerId).length >= 2) {
+      throw new Error('Voice processor is busy; try again shortly');
+    }
+    if (this.#jobs.size >= MAX_STORED_JOBS) {
+      const completed = [...this.#jobs].find(([, job]) => job.state !== 'pending');
+      if (completed) this.#retire(completed[0], completed[1]);
+      else throw new Error('Voice processor is busy');
+    }
+    const jobId = this.#createId();
+    const job: AudioJob = { companyId, ownerId, state: 'pending', expired: false, controller: new AbortController(), settled: Promise.resolve() };
+    this.#jobs.set(jobId, job);
+    job.expiry = this.#setTimer(() => this.#expire(jobId, job), this.#ttlMs);
+    job.expiry.unref?.();
+    // Never await inference in a Paperclip bridge action: the worker RPC defaults to 30 seconds.
+    job.settled = Promise.resolve().then(() => work(job.controller.signal)).then(
+      (result) => { if (this.#jobs.get(jobId) === job && !job.expired) { job.state = 'ready'; job.result = result; } },
+      () => { if (this.#jobs.get(jobId) === job && !job.expired) { job.state = 'error'; job.error = 'Local audio processing failed; check the Voice plugin configuration'; } },
+    );
+    return { jobId };
+  }
+
+  poll(companyId: string, ownerId: string, jobId: string): { status: JobState; result?: unknown; error?: string } {
+    const job = this.#owned(companyId, ownerId, jobId);
+    if (job.state === 'pending') return { status: 'pending' };
+    const response = job.state === 'ready'
+      ? { status: 'ready' as const, result: job.result }
+      : { status: 'error' as const, error: job.error };
+    this.#retire(jobId, job);
+    return response;
+  }
+
+  async cancel(companyId: string, ownerId: string, jobId: string): Promise<void> {
+    const job = this.#owned(companyId, ownerId, jobId);
+    job.controller.abort();
+    await job.settled;
+    this.#retire(jobId, job);
+  }
+
+  async shutdown(): Promise<void> {
+    const pending = [...this.#jobs];
+    for (const [, job] of pending) job.controller.abort();
+    await Promise.all(pending.map(([, job]) => job.settled));
+    for (const [jobId, job] of pending) this.#retire(jobId, job);
+  }
+}
+
+const audioJobs = new AudioJobStore();
 const STREAM_IDLE_MS = 90_000;
 type VoiceStream = {
   companyId: string;
@@ -90,36 +190,6 @@ function requireScope(
   }
   // local_trusted single-operator instances may have no persisted board user id.
   return { companyId, ownerId: auth.actor.userId ?? 'local-board' };
-}
-
-function pruneJobs(): void {
-  const now = Date.now();
-  for (const [id, job] of jobs) if (job.expiresAt <= now) {
-    job.controller.abort();
-    // Keep pending work counted against capacity until its process has exited.
-    void job.settled.then(() => { if (jobs.get(id) === job) jobs.delete(id); });
-  }
-}
-
-function startJob(companyId: string, ownerId: string, work: (signal: AbortSignal) => Promise<unknown>): { jobId: string } {
-  pruneJobs();
-  const active = [...jobs.values()].filter((job) => job.state === 'pending');
-  if (active.length >= MAX_ACTIVE_JOBS || active.filter((job) => job.companyId === companyId && job.ownerId === ownerId).length >= 2) {
-    throw new Error('Voice processor is busy; try again shortly');
-  }
-  if (jobs.size >= 16) {
-    const completed = [...jobs].find(([, job]) => job.state !== 'pending');
-    if (completed) jobs.delete(completed[0]); else throw new Error('Voice processor is busy');
-  }
-  const jobId = randomUUID();
-  const job: AudioJob = { companyId, ownerId, state: 'pending', expiresAt: Date.now() + JOB_TTL_MS, controller: new AbortController(), settled: Promise.resolve() };
-  jobs.set(jobId, job);
-  // Never await inference in a Paperclip bridge action: the worker RPC defaults to 30 seconds.
-  job.settled = Promise.resolve().then(() => work(job.controller.signal)).then(
-    (result) => { if (jobs.get(jobId) === job) { job.state = 'ready'; job.result = result; } },
-    () => { if (jobs.get(jobId) === job) { job.state = 'error'; job.error = 'Local audio processing failed; check the Voice plugin configuration'; } },
-  );
-  return { jobId };
 }
 
 const plugin = definePlugin({
@@ -200,7 +270,7 @@ const plugin = definePlugin({
       const process = new LocalSpeechStream(config, { onClose: () => {
         clearTimeout(stream.expiry);
         stream.turnChunks.length = 0;
-        if (stream.fallbackJobId) jobs.get(stream.fallbackJobId)?.controller.abort();
+        if (stream.fallbackJobId) void audioJobs.cancel(stream.companyId, stream.ownerId, stream.fallbackJobId).catch(() => undefined);
         streams.delete(streamId);
       } });
       const stream: VoiceStream = { ...scope, process, config, turnChunks: [], turnBytes: 0 };
@@ -234,7 +304,7 @@ const plugin = definePlugin({
         stream.turnBytes = 0;
         if (typeof result?.text !== 'string' || result.text.trim() || !bytes || stream.process.closed) return result;
         const audioBase64 = streamTurnWav(chunks, bytes).toString('base64');
-        const { jobId } = startJob(companyId, ownerId, async signal => ({
+        const { jobId } = audioJobs.start(companyId, ownerId, async signal => ({
           text: await transcribeWithPython({ config: stream.config, language: 'de', audioBase64, mimeType: 'audio/wav', signal }),
         }));
         stream.fallbackJobId = jobId;
@@ -262,7 +332,7 @@ const plugin = definePlugin({
       const mimeType = requiredString(params, 'mimeType');
       decodeBase64Audio(audioBase64); // Reject oversized audio before queueing work.
       const language = allowedLanguage(params.language, config.language);
-      return startJob(companyId, ownerId, async signal => ({
+      return audioJobs.start(companyId, ownerId, async signal => ({
         text: await transcribeAudio(config, {
           language, audioBase64, mimeType, timeoutMs: 120_000, signal,
         }),
@@ -293,9 +363,9 @@ const plugin = definePlugin({
           text = `${voiceConfirmationStatus('created', language)} ${text}`.trim();
         }
       }
-      if (!text) return startJob(companyId, ownerId, async () => ({ audioBase64: '', mime: 'audio/wav', bytes: 0, truncated }));
+      if (!text) return audioJobs.start(companyId, ownerId, async () => ({ audioBase64: '', mime: 'audio/wav', bytes: 0, truncated }));
       const voice = voiceForLanguage(config, language);
-      return startJob(companyId, ownerId, async signal => ({
+      return audioJobs.start(companyId, ownerId, async signal => ({
         ...await synthesizeAudio(config, {
           language, voice, speechRate: config.speechRate, text, timeoutMs: 120_000, signal,
         }), truncated,
@@ -307,7 +377,7 @@ const plugin = definePlugin({
       const config = await configFor(companyId);
       const language = allowedLanguage(params.language, config.language);
       const text = voiceConfirmationPrompt(requiredString(params, 'transcript'), language);
-      return startJob(companyId, ownerId, signal => synthesizeAudio(config, {
+      return audioJobs.start(companyId, ownerId, signal => synthesizeAudio(config, {
         language, voice: voiceForLanguage(config, language), speechRate: config.speechRate, text, timeoutMs: 120_000, signal,
       }));
     });
@@ -320,7 +390,7 @@ const plugin = definePlugin({
       const text = STATUS_MESSAGES[language]?.[status] ?? voiceConfirmationStatus(status, language);
       if (!text) throw new Error('Unknown status message');
       const voice = voiceForLanguage(config, language);
-      return startJob(companyId, ownerId, signal => synthesizeAudio(config, {
+      return audioJobs.start(companyId, ownerId, signal => synthesizeAudio(config, {
         language, voice, speechRate: config.speechRate, text, timeoutMs: 120_000, signal,
       }));
     });
@@ -328,25 +398,14 @@ const plugin = definePlugin({
     ctx.actions.register('voice-cancel', async (params, auth) => {
       const { companyId, ownerId } = requireScope(params, auth);
       const jobId = requiredString(params, 'jobId');
-      const job = jobs.get(jobId);
-      if (!job || job.companyId !== companyId || job.ownerId !== ownerId) throw new Error('Voice job not found');
-      job.controller.abort();
-      await job.settled;
-      jobs.delete(jobId);
+      await audioJobs.cancel(companyId, ownerId, jobId);
       return { cancelled: true };
     });
 
     ctx.actions.register('voice-poll', async (params, auth) => {
       const { companyId, ownerId } = requireScope(params, auth);
       const jobId = requiredString(params, 'jobId');
-      pruneJobs();
-      const job = jobs.get(jobId);
-      if (!job || job.companyId !== companyId || job.ownerId !== ownerId) throw new Error('Voice job not found');
-      return {
-        status: job.state,
-        ...(job.state === 'ready' ? { result: job.result } : {}),
-        ...(job.state === 'error' ? { error: job.error } : {}),
-      };
+      return audioJobs.poll(companyId, ownerId, jobId);
     });
   },
   async onValidateConfig(raw) {
@@ -362,11 +421,8 @@ const plugin = definePlugin({
   async onShutdown() {
     const activeStreams = [...streams.values()];
     for (const stream of activeStreams) stream.process.close();
-    const pending = [...jobs.values()];
-    for (const job of pending) job.controller.abort();
-    await Promise.all([...pending.map(job => job.settled), ...activeStreams.map(stream => stream.process.done),
+    await Promise.all([audioJobs.shutdown(), ...activeStreams.map(stream => stream.process.done),
       ...[...realtimeLeases.values()].map(lease => lease.close?.())]);
-    jobs.clear();
   },
   async onHealth() { return { status: 'ok' }; },
 });

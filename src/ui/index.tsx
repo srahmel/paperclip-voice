@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
 import { createPortal } from 'react-dom';
 import { useHostLocation, useHostNavigation, usePluginAction, usePluginData, type PluginWidgetProps } from '@paperclipai/plugin-sdk/ui';
-import { createSpeechDetector, DEFAULT_SPEECH_LEVEL, rememberVoiceAgent, realtimeAgentTarget, routeTarget, vadDecision, voiceMessage, voiceSessionTarget, VOICE_LANGUAGES } from '../lib/voice-utils.mjs';
+import { createSpeechDetector, DEFAULT_SPEECH_LEVEL, rememberVoiceAgent, realtimeAgentTarget, routeTarget, vadDecision, voiceMessage, voiceOpenRequest, VOICE_LANGUAGES } from '../lib/voice-utils.mjs';
 import { audioBlobToBase64, audioBase64ToBuffer, waitForVoiceJob } from '../lib/plugin-audio.mjs';
+import { stopVoiceSessionResources } from '../lib/voice-session.mjs';
 import { ensureNativeAgentChat, ensureAgentChatAvailable, resolveNativeTask, readNativeAgentChat, listVoiceTargets, readNativeComments, postNativeComment } from '../lib/paperclip-client.mjs';
 import { appendDictation, useVoiceMounts, type DraftBinding } from './composer-mounts';
 import { VoiceIcon } from './voice-icons';
@@ -166,13 +167,23 @@ export function VoiceOverlay({ context }: PluginWidgetProps) {
   }, []);
 
   const teardown = useCallback(() => {
-    sessionActiveRef.current = false;
-    epochRef.current += 1;
-    sessionPathRef.current = null;
-    voiceNavigationRef.current = null;
-    localConversationRef.current?.();
+    stopVoiceSessionResources({
+      invalidate: () => {
+        sessionActiveRef.current = false;
+        epochRef.current += 1;
+        sessionPathRef.current = null;
+        voiceNavigationRef.current = null;
+      },
+      localConversation: localConversationRef.current,
+      realtimeConversation: realtimeConversationRef.current,
+      silenceTimer: silenceIntervalRef.current,
+      monitorTimer: monitorIntervalRef.current,
+      recorder: recorderRef.current,
+      playingSource: playingSourceRef.current,
+      stream: streamRef.current,
+      audioContext: audioContextRef.current,
+    });
     localConversationRef.current = null;
-    realtimeConversationRef.current?.stop();
     realtimeConversationRef.current = null;
     setPlaybackBlocked(false);
     handsFreeRef.current = false;
@@ -183,24 +194,15 @@ export function VoiceOverlay({ context }: PluginWidgetProps) {
     waitPlaybackRef.current = null;
     waitAudioRef.current = null;
     acceptedAudioRef.current = null;
-    if (silenceIntervalRef.current) clearInterval(silenceIntervalRef.current);
     silenceIntervalRef.current = null;
-    if (monitorIntervalRef.current) clearInterval(monitorIntervalRef.current);
     monitorIntervalRef.current = null;
     monitorBusyRef.current = false;
     utteranceStartedRef.current = false;
-    if (recorderRef.current && recorderRef.current.state !== 'inactive') {
-      recorderRef.current.onstop = null;
-      recorderRef.current.stop();
-    }
     recorderRef.current = null;
-    playingSourceRef.current?.stop();
     playingSourceRef.current = null;
     playbackEndedAtRef.current = 0;
-    streamRef.current?.getTracks().forEach((track) => track.stop());
     streamRef.current = null;
     analyserRef.current = null;
-    void audioContextRef.current?.close().catch(() => undefined);
     audioContextRef.current = null;
     activeIssueIdRef.current = null;
     seenCommentIdsRef.current.clear();
@@ -237,12 +239,11 @@ export function VoiceOverlay({ context }: PluginWidgetProps) {
   useEffect(() => {
     const open = (event: Event) => {
       const detail = (event as CustomEvent).detail;
-      if (detail?.companyId !== companyId) return;
-      const issueId = typeof detail.issueId === 'string' ? detail.issueId : undefined;
-      const next = voiceSessionTarget(pathname, companyId, issueId) as Target | null;
+      const request = voiceOpenRequest(detail, companyId, pathname);
+      if (!request) return;
       refreshVoiceHealth();
       draftRef.current = null; setMode('conversation');
-      teardown(); setGeneralLauncher(!issueId); setTarget(next); setCreatedTasks([]); setLastReply(''); setError(null); setOpened(true);
+      teardown(); setGeneralLauncher(!request.issueId); setTarget(request.target as Target | null); setCreatedTasks([]); setLastReply(''); setError(null); setOpened(true);
     };
     window.addEventListener('paperclip-voice-open', open);
     window.addEventListener('paperclip-voice-open-task', open);

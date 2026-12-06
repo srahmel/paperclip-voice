@@ -168,6 +168,14 @@ export function voiceSessionTarget(pathname, companyId, issueId, storage = undef
   return route;
 }
 
+/** Validate a plugin launcher event before binding Voice to its company/task scope. */
+export function voiceOpenRequest(detail, companyId, pathname, storage = undefined) {
+  if (!detail || detail.companyId !== companyId) return null;
+  const issueId = detail.issueId;
+  if (issueId !== undefined && (typeof issueId !== 'string' || !/^[a-z0-9][a-z0-9-]{0,127}$/i.test(issueId))) return null;
+  return { issueId, target: voiceSessionTarget(pathname, companyId, issueId, storage) };
+}
+
 export function realtimeAgentTarget(pathname, companyId, storage = undefined) {
   const route = routeTarget(pathname);
   return voiceSessionTarget(route?.kind === 'chat' ? pathname : '', companyId, undefined, storage);
