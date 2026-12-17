@@ -4,8 +4,11 @@ dist/
 .env
 .env.*
 !.env.example
+!.env.sample
+!.env.template
 !.github/workflows/*
 .DS_Store
+Thumbs.db
 coverage/
 *.wav
 *.mp3
@@ -36,3 +39,5 @@ models/
 .idea/
 .vscode/
 *.tsbuildinfo
+/.hum-972-build/
+/.worktrees/
